@@ -10,6 +10,7 @@ import { type ApiContext, handleRequest } from "./api.ts";
 import { type Ownership, ownStateDir } from "./lock.ts";
 import { bearer, Relay } from "./relay.ts";
 import type { Gateway } from "./shared.ts";
+import { SignIns } from "./sign-ins.ts";
 import { StorageError, Store } from "./store.ts";
 
 /** The service's configuration, validated. */
@@ -46,12 +47,21 @@ export class Service {
 		this.#log = log;
 		this.failed = new Promise((resolve) => (this.#reportFailure = resolve));
 		const secret = digest(config.secret);
+		const isSecret = (candidate: string) => timingSafeEqual(digest(candidate), secret);
 		const authorized = (request: IncomingMessage) => {
 			const token = bearer(request);
-			return token !== undefined && timingSafeEqual(digest(token), secret);
+			return token !== undefined && isSecret(token);
 		};
 		this.#relay = new Relay({ store, authorized, log, fail: (error) => this.#fail(error) });
-		this.#api = { store, relay: this.#relay, gateway: config.gateway.origin, authorized };
+		this.#api = {
+			store,
+			relay: this.#relay,
+			signIns: new SignIns(),
+			gateway: config.gateway.origin,
+			secret: config.secret,
+			isSecret,
+			authorized,
+		};
 	}
 
 	/** Listens on every address of `gateway`; `::1` of `localhost` is skipped where IPv6 is unavailable. */

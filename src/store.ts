@@ -124,7 +124,7 @@ export class Store {
 
 	/** Issues a single-use enrollment code with an optional name hint. */
 	issueCode(name: string | undefined): { code: string; expiresAt: number } {
-		const code = newCode();
+		const code = newCode(20);
 		const expiresAt = this.#now() + CODE_SECONDS * 1000;
 		this.#mutate((next) => {
 			next.codes.push({ hash: hash(code), expiresAt, ...(name === undefined ? {} : { name }) });
@@ -289,20 +289,20 @@ function hash(secret: string): string {
 }
 
 /** An unguessable bearer token: `prefix`, `_`, and 256 random bits. */
-function newToken(prefix: string): string {
+export function newToken(prefix: string): string {
 	return `${prefix}_${randomBytes(32).toString("base64url")}`;
 }
 
 /** Letters of enrollment codes: no 0/O and 1/I/L, so a code read aloud or copied by hand survives. */
 const CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ";
 
-/** An enrollment code: 20 letters of `CODE_ALPHABET` (about 99 random bits). */
-function newCode(): string {
+/** A random code of `length` letters of `CODE_ALPHABET` (about 4.95 bits each; enrollment codes take 20). */
+export function newCode(length: number): string {
 	let code = "";
 	// Rejection sampling keeps every letter equally likely.
-	while (code.length < 20) {
+	while (code.length < length) {
 		for (const byte of randomBytes(32)) {
-			if (byte < 248 && code.length < 20) code += CODE_ALPHABET[byte % CODE_ALPHABET.length];
+			if (byte < 248 && code.length < length) code += CODE_ALPHABET[byte % CODE_ALPHABET.length];
 		}
 	}
 	return code;

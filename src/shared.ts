@@ -1,11 +1,11 @@
-// The contract the radius-light service and its p4 plugin share: the fixed local identity and the validation of the
-// shared configuration (`RADIUS_LIGHT_GATEWAY`, `RADIUS_LIGHT_SECRET`). Side-effect free and without imports, so the
-// plugin can import it without starting or pulling in the service.
+// The radius-light contract: the fixed local identity and the validation of the shared configuration
+// (`RADIUS_LIGHT_GATEWAY`, `RADIUS_LIGHT_SECRET`). Side-effect free and without imports, so anything can import it
+// without starting or pulling in the service.
 
 /** The one organization every radius-light installation reports (installations differ by gateway and secret). */
 export const ORGANIZATION_ID = "radius-light";
 
-/** The one owner principal: in enrollment responses and in every client channel announced to an agent. */
+/** The one owner principal: in enrollment responses, p4's `/v1/context` and every client channel announced to an agent. */
 export const OWNER_PRINCIPAL = {
 	kind: "user",
 	id: "radius-light-owner",

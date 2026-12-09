@@ -1,18 +1,26 @@
 // The HTTP API: the owner's management requests (list, enroll, remove machines; JSON, authenticated by the shared
-// secret) and the agents' OAuth token endpoint (enrollment-code redemption and refresh; form-encoded). Field spellings
-// and grant names are those of Radius, which p4 and pi-env already speak.
+// secret), the OAuth token endpoint (form-encoded) for agents (client `pi-env`: enrollment-code redemption and refresh)
+// and for p4 (client `pi-gateway`: device-code sign-in and refresh), and p4's sign-in surface: starting a device
+// sign-in, the owner's approval page `/device`, and who the shared secret is (`/v1/context`). Field spellings and grant
+// names are those of Radius, which p4 and pi-env already speak. p4's credential is the shared secret itself.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { bearer, type Relay } from "./relay.ts";
+import type { Relay } from "./relay.ts";
 import { ORGANIZATION_ID, OWNER_PRINCIPAL } from "./shared.ts";
+import { SIGN_IN_SECONDS, type SignIns } from "./sign-ins.ts";
 import { ACCESS_TOKEN_SECONDS, isMachineName, isServerId, type Store } from "./store.ts";
 
 /** What the API works with. */
 export type ApiContext = {
 	readonly store: Store;
 	readonly relay: Relay;
-	/** The gateway origin agents are told to use. */
+	readonly signIns: SignIns;
+	/** The gateway origin agents and p4 are told to use. */
 	readonly gateway: string;
+	/** The shared secret: what a p4 sign-in yields as its access and refresh token. */
+	readonly secret: string;
+	/** Whether `candidate` is the shared secret. */
+	readonly isSecret: (candidate: string) => boolean;
 	/** Whether a request carries the shared secret. */
 	readonly authorized: (request: IncomingMessage) => boolean;
 };
@@ -23,10 +31,14 @@ export async function handleRequest(request: IncomingMessage, response: ServerRe
 	const route = `${request.method} ${url.pathname}`;
 	try {
 		if (route === "POST /v1/oauth/token") return await token(request, response, context);
+		if (route === "POST /v1/oauth/device") return await startSignIn(request, response, context);
+		if (route === "GET /device") return page(response, 200, approvalForm(""));
+		if (route === "POST /device") return await approve(request, response, context);
 		const removal = /^\/v1\/pi\/servers\/([^/]+)\/([^/]+)$/.exec(url.pathname);
-		const managed = route === "GET /v1/pi/servers" || route === "POST /v1/pi/servers/enrollments";
+		const managed = route === "GET /v1/pi/servers" || route === "POST /v1/pi/servers/enrollments" || route === "GET /v1/context";
 		if (!managed && !(request.method === "DELETE" && removal !== null)) return json(response, 404, error("not_found"));
 		if (!context.authorized(request)) return json(response, 401, error("invalid_token"));
+		if (route === "GET /v1/context") return whoAmI(response);
 		if (route === "GET /v1/pi/servers") return list(url, response, context);
 		if (route === "POST /v1/pi/servers/enrollments") return await enroll(request, response, context);
 		return remove(removal?.[1] ?? "", removal?.[2] ?? "", response, context);
@@ -86,25 +98,27 @@ function remove(organization: string, serverId: string, response: ServerResponse
 	response.writeHead(204).end();
 }
 
+/** `POST /v1/oauth/token`: the grants of agents (client `pi-env`) and of p4 (client `pi-gateway`), kept apart. */
+async function token(request: IncomingMessage, response: ServerResponse, context: ApiContext): Promise<void> {
+	const form = await readForm(request);
+	if (form === undefined) return oauthError(response, "invalid_request", "expected a form body");
+	const client = field(form, "client_id");
+	if (client === AGENT_CLIENT) return agentToken(form, response, context);
+	if (client === OWNER_CLIENT) return ownerToken(form, response, context);
+	oauthError(response, "invalid_client", "unknown client");
+}
+
+const AGENT_CLIENT = "pi-env";
 const CODE_GRANT = "urn:radius:params:oauth:grant-type:enrollment_code";
 const TOKEN_FIELDS = { token_type: "Bearer", expires_in: ACCESS_TOKEN_SECONDS, scope: "host offline_access" } as const;
 
-/** `POST /v1/oauth/token`: redeems an enrollment code or refreshes an access token, for the client `pi-env`. */
-async function token(request: IncomingMessage, response: ServerResponse, context: ApiContext): Promise<void> {
-	const text = await readBody(request);
-	const type = (request.headers["content-type"] ?? "").split(";")[0]?.trim().toLowerCase();
-	if (type !== "application/x-www-form-urlencoded") return oauthError(response, "invalid_request", "expected a form body");
-	const form = new URLSearchParams(text);
-	const field = (name: string): string | undefined | null => {
-		const values = form.getAll(name);
-		return values.length > 1 ? null : values[0];
-	};
-	if (field("client_id") !== "pi-env") return oauthError(response, "invalid_client", "unknown client");
-	const grant = field("grant_type");
+/** An agent's token request: redeems an enrollment code or refreshes an access token. */
+function agentToken(form: URLSearchParams, response: ServerResponse, context: ApiContext): void {
+	const grant = field(form, "grant_type");
 	if (grant === CODE_GRANT) {
-		const code = field("code");
-		const serverId = field("server_id");
-		const name = field("name");
+		const code = field(form, "code");
+		const serverId = field(form, "server_id");
+		const name = field(form, "name");
 		if (!code || !serverId || !isServerId(serverId)) return oauthError(response, "invalid_request", "code and server_id are required");
 		if (name === null || (name !== undefined && !isMachineName(name))) return oauthError(response, "invalid_request", "invalid name");
 		const redemption = context.store.redeem(code, serverId, name);
@@ -120,7 +134,7 @@ async function token(request: IncomingMessage, response: ServerResponse, context
 		});
 	}
 	if (grant === "refresh_token") {
-		const refreshToken = field("refresh_token");
+		const refreshToken = field(form, "refresh_token");
 		if (!refreshToken) return oauthError(response, "invalid_request", "refresh_token is required");
 		const accessToken = context.store.refresh(refreshToken);
 		if (accessToken === undefined) return oauthError(response, "invalid_grant", "the refresh token is not valid");
@@ -130,10 +144,97 @@ async function token(request: IncomingMessage, response: ServerResponse, context
 	oauthError(response, "unsupported_grant_type", "unsupported grant type");
 }
 
+const OWNER_CLIENT = "pi-gateway";
+const OWNER_SCOPES = new Set(["gateway", "offline_access"]);
+
+/** `POST /v1/oauth/device` (client `pi-gateway`): starts a p4 sign-in the owner approves at `/device`. */
+async function startSignIn(request: IncomingMessage, response: ServerResponse, context: ApiContext): Promise<void> {
+	const form = await readForm(request);
+	if (form === undefined) return oauthError(response, "invalid_request", "expected a form body");
+	if (field(form, "client_id") !== OWNER_CLIENT) return oauthError(response, "invalid_client", "unknown client");
+	const scope = field(form, "scope");
+	if (scope === null || (scope !== undefined && !scope.split(" ").every((part) => OWNER_SCOPES.has(part))))
+		return oauthError(response, "invalid_scope", "unsupported scope");
+	const { deviceCode, userCode } = context.signIns.start();
+	json(response, 200, {
+		device_code: deviceCode,
+		user_code: userCode,
+		verification_uri: `${context.gateway}/device`,
+		expires_in: SIGN_IN_SECONDS,
+		interval: 1,
+	});
+}
+
+const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
+
+/** How often p4 is told to refresh. The shared secret it gets does not expire; p4 refreshes on this schedule. */
+const OWNER_REFRESH_SECONDS = 24 * 60 * 60;
+
+/** p4's token request: redeems an approved device sign-in or refreshes; either yields the current shared secret. */
+function ownerToken(form: URLSearchParams, response: ServerResponse, context: ApiContext): void {
+	const grant = field(form, "grant_type");
+	const credential = { access_token: context.secret, refresh_token: context.secret, token_type: "Bearer", expires_in: OWNER_REFRESH_SECONDS };
+	if (grant === DEVICE_GRANT) {
+		const deviceCode = field(form, "device_code");
+		if (!deviceCode) return oauthError(response, "invalid_request", "device_code is required");
+		const poll = context.signIns.redeem(deviceCode);
+		if (poll === "approved") return json(response, 200, credential);
+		if (poll === "pending") return oauthError(response, "authorization_pending", "the sign-in is not approved yet");
+		if (poll === "expired") return oauthError(response, "expired_token", "the sign-in expired");
+		return oauthError(response, "invalid_grant", "the device code is not valid");
+	}
+	if (grant === "refresh_token") {
+		const refreshToken = field(form, "refresh_token");
+		if (!refreshToken) return oauthError(response, "invalid_request", "refresh_token is required");
+		if (!context.isSecret(refreshToken)) return oauthError(response, "invalid_grant", "the refresh token is not valid");
+		return json(response, 200, credential);
+	}
+	if (!grant) return oauthError(response, "invalid_request", "grant_type is required");
+	oauthError(response, "unsupported_grant_type", "unsupported grant type");
+}
+
+/** `GET /v1/context` (with the shared secret): the fixed owner and organization, who p4's sign-in is. */
+function whoAmI(response: ServerResponse): void {
+	json(response, 200, {
+		actor: { principal_id: OWNER_PRINCIPAL.id, principal_kind: OWNER_PRINCIPAL.kind },
+		organization: { id: ORGANIZATION_ID },
+	});
+}
+
+/**
+ * `POST /device` `user_code`, `secret`: the owner approves a p4 sign-in. Only from the page itself (a browser's
+ * `Origin`, when sent, must be the gateway). The secret is checked first, so a wrong one tells nothing about the code;
+ * neither is ever written back.
+ */
+async function approve(request: IncomingMessage, response: ServerResponse, context: ApiContext): Promise<void> {
+	const origin = request.headers.origin;
+	const form = await readForm(request);
+	if (origin !== undefined && origin !== context.gateway) return page(response, 403, approvalForm(OTHER_ORIGIN));
+	if (form === undefined) return page(response, 400, approvalForm(NOT_VALID));
+	const userCode = field(form, "user_code");
+	const secret = field(form, "secret");
+	if (!userCode || !secret || !context.isSecret(secret) || !context.signIns.approve(userCode))
+		return page(response, 400, approvalForm(NOT_VALID));
+	page(response, 200, APPROVED);
+}
+
 /** The largest request body accepted. */
 const MAX_BODY_BYTES = 16 * 1024;
 
 class BodyTooLarge extends Error {}
+
+/** A form-encoded request body; `undefined` for another content type. Over MAX_BODY_BYTES rejects with `BodyTooLarge`. */
+async function readForm(request: IncomingMessage): Promise<URLSearchParams | undefined> {
+	const text = await readBody(request);
+	const type = (request.headers["content-type"] ?? "").split(";")[0]?.trim().toLowerCase();
+	return type === "application/x-www-form-urlencoded" ? new URLSearchParams(text) : undefined;
+}
+
+/** A form field: its value, `undefined` when absent, `null` when repeated. */
+function field(form: URLSearchParams, name: string): string | undefined | null {
+	const values = form.getAll(name);
+	return values.length > 1 ? null : values[0];
+}
 
 /** A request body as UTF-8 text; over MAX_BODY_BYTES rejects with `BodyTooLarge`. */
 async function readBody(request: IncomingMessage): Promise<string> {
@@ -165,6 +266,49 @@ function json(response: ServerResponse, status: number, body: unknown, close = f
 		...(close ? { connection: "close" } : {}),
 	});
 	response.end(JSON.stringify(body));
+}
+
+const NOT_VALID = "The code or the secret is not valid.";
+const OTHER_ORIGIN = "Open the address p4 showed and approve there.";
+
+/** The approval page, with `problem` (a fixed text, never request input) above the form when there is one. */
+function approvalForm(problem: string): string {
+	return `<h1>Approve a p4 sign-in</h1>
+<p>A p4 Pi asks to sign in to this radius-light relay. Enter the code it shows and the relay's shared secret
+(<code>RADIUS_LIGHT_SECRET</code>). Approving gives that Pi the shared secret: it can then manage the relay's
+machines and open sessions on them.</p>
+${problem === "" ? "" : `<p class="problem">${problem}</p>\n`}<form method="post" action="/device">
+<label>Code <input name="user_code" required autocomplete="off" autocapitalize="characters" spellcheck="false"></label>
+<label>Shared secret <input name="secret" type="password" required autocomplete="off"></label>
+<button type="submit">Approve</button>
+</form>`;
+}
+
+const APPROVED = `<h1>Sign-in approved</h1>
+<p>Return to p4: it finishes signing in within a few seconds.</p>`;
+
+/** Answers with an HTML page around `body`: no scripts, no framing, never cached. */
+function page(response: ServerResponse, status: number, body: string): void {
+	response.writeHead(status, {
+		"content-type": "text/html; charset=utf-8",
+		"cache-control": "no-store",
+		"content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+		"x-frame-options": "DENY",
+		"x-content-type-options": "nosniff",
+		// `no-referrer` also makes a browser's form POST carry `Origin: null`, failing our same-origin check.
+		"referrer-policy": "same-origin",
+	});
+	response.end(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>radius-light</title>
+<style>body{font-family:system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem;line-height:1.5}
+label{display:block;margin:1rem 0}input{display:block;width:100%;padding:.4rem;font-size:1rem;box-sizing:border-box}
+button{padding:.5rem 1.2rem;font-size:1rem}.problem{color:#b00020}</style></head>
+<body>
+${body}
+</body>
+</html>
+`);
 }
 
 /** `text` as one POSIX shell word. */

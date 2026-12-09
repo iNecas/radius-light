@@ -4,14 +4,16 @@ A local, loopback-only stand-in for Radius: pi-env agents enroll with it and con
 removes machines and runs pi-env sessions on them through it. It speaks the wire contracts p4 and pi-env already use:
 
 - management: `GET /v1/pi/servers?kind=env`, `POST /v1/pi/servers/enrollments`, `DELETE /v1/pi/servers/{organization}/{server}`
-- tokens: `POST /v1/oauth/token` with the enrollment-code and `refresh_token` grants (client `pi-env`)
+- tokens: `POST /v1/oauth/token` with the enrollment-code and `refresh_token` grants (client `pi-env`), and the
+  device-code and `refresh_token` grants (client `pi-gateway`, p4's sign-in)
+- p4 sign-in: `POST /v1/oauth/device`, the owner's approval page `/device`, and `GET /v1/context`
 - relay: `pi-server.host.v5` and `pi-server.client.v2` on `/v1/servers/{id}/connect`, `pi-server.channel.v1` on
   `/v1/servers/{id}/channels/{connection}`
 
 The shared secret authenticates management requests and client channels. Agents get their own machine-bound
 credentials when they redeem an enrollment code. There is one fixed organization (`radius-light`) and owner
-(`radius-light-owner`). Browser forwarding, public origins, device/browser enrollment and installers are out of
-scope.
+(`radius-light-owner`). Browser forwarding, public origins, device/browser enrollment of agents, model gateway, backup
+storage and installers are out of scope.
 
 ## Running the service
 
@@ -53,6 +55,23 @@ operating system releases that lock when the process ends.
 Lifetimes: access tokens last 24 hours. Refresh tokens stay valid until the machine is removed. Enrollment codes last
 10 minutes and can be used once.
 
+## Signing p4 in
+
+Start p4 with `P4_RADIUS_GATEWAY` set to the relay's gateway, written as p4 accepts it: `http://localhost:<port>`,
+`http://127.0.0.1:<port>` or `http://[::1]:<port>` (p4 accepts no other loopback spelling). Then use p4's existing Radius
+sign-in; sign out of a hosted Radius account first, since a saved sign-in keeps its own gateway. p4 shows a code and a
+link to the relay's `/device` page. Open it, enter the code and `RADIUS_LIGHT_SECRET`, and approve.
+
+- What p4 gets is the shared secret itself, as both its access and refresh token, with a 24-hour refresh interval. A
+  refresh succeeds while the refresh token is the current secret; the secret does not expire.
+- Sign-in attempts last 10 minutes, are kept in memory only (a restart forgets them; start again) and are redeemed once.
+  A completed sign-in survives restarts, since p4 keeps the secret.
+- Changing `RADIUS_LIGHT_SECRET` signs p4 out: sign in again. Agents keep their credentials.
+- p4's Sign out forgets the secret in p4 only; nothing is revoked at the relay.
+- The approval page uses no scripts and accepts the code and secret only in its form's POST body, from its own origin.
+- The relay serves no models or backups: after signing in, turn off **Add Radius models to Pi** in p4's Settings and
+  leave Radius backups unconfigured.
+
 ## Enrolling an agent
 
 `POST /v1/pi/servers/enrollments` (p4's "add machine") returns a code and commands for an already-installed `pi-env`:
@@ -82,6 +101,6 @@ node --test test/relay.test.ts   # one file
 npm run clean    # remove .tmp/
 ```
 
-`p4/` is reserved for the p4 plugin. `src/shared.ts` holds the fixed identity and the validation of
-`RADIUS_LIGHT_GATEWAY` and `RADIUS_LIGHT_SECRET`. Both the service and the plugin use it. Importing it has no side
-effects and does not start the service.
+`src/shared.ts` holds the fixed identity and the validation of `RADIUS_LIGHT_GATEWAY` and `RADIUS_LIGHT_SECRET`.
+Importing it has no side effects and does not start the service. `src/sign-ins.ts` keeps p4's pending sign-in attempts;
+`src/api.ts` serves their endpoints and the approval page.
