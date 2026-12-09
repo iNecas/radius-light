@@ -1,6 +1,14 @@
 # radius-light
 
-A local, loopback-only stand-in for Radius: pi-env agents enroll with it and connect to it, and p4 lists, enrolls and
+A local stand-in for Radius service. It allows connecting the execution environments
+to Pi's [p4](https://github.com/earendil-works/pi/tree/main/apps/p4) while keeping
+all your connections on a local network.
+
+The purpose is not to provide a production-level public-facing ready service
+as an alternative to radius services, neither to have a feature parity
+with the radius service.
+
+`pi-env` agents enroll with it and connect to it, and p4 lists, enrolls and
 removes machines and runs pi-env sessions on them through it. It speaks the wire contracts p4 and pi-env already use:
 
 - management: `GET /v1/pi/servers?kind=env`, `POST /v1/pi/servers/enrollments`, `DELETE /v1/pi/servers/{organization}/{server}`
@@ -21,10 +29,16 @@ Requires Node.js 22.18 or later. The service runs from its TypeScript sources.
 
 ```sh
 npm install --ignore-scripts
-RADIUS_LIGHT_GATEWAY=http://127.0.0.1:8787 \
-RADIUS_LIGHT_SECRET='a long random secret' \
-RADIUS_LIGHT_STATE_DIR="$HOME/.local/state/radius-light" \
-  ./bin/radius-light.js          # or: npm start
+export RADIUS_LIGHT_GATEWAY=http://127.0.0.1:8787 \
+export RADIUS_LIGHT_SECRET='a long random secret' \
+export RADIUS_LIGHT_STATE_DIR="$HOME/.local/state/radius-light" \
+npm start
+```
+
+On p4 side, let the app know about the radius-light:
+
+```sh
+export P4_RADIUS_GATEWAY="${RADIUS_LIGHT_GATEWAY}"
 ```
 
 All three variables are required and are read at startup only. To change them, restart the service.
