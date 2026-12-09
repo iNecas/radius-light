@@ -1,0 +1,87 @@
+# radius-light
+
+A local, loopback-only stand-in for Radius: pi-env agents enroll with it and connect to it, and p4 lists, enrolls and
+removes machines and runs pi-env sessions on them through it. It speaks the wire contracts p4 and pi-env already use:
+
+- management: `GET /v1/pi/servers?kind=env`, `POST /v1/pi/servers/enrollments`, `DELETE /v1/pi/servers/{organization}/{server}`
+- tokens: `POST /v1/oauth/token` with the enrollment-code and `refresh_token` grants (client `pi-env`)
+- relay: `pi-server.host.v5` and `pi-server.client.v2` on `/v1/servers/{id}/connect`, `pi-server.channel.v1` on
+  `/v1/servers/{id}/channels/{connection}`
+
+The shared secret authenticates management requests and client channels. Agents get their own machine-bound
+credentials when they redeem an enrollment code. There is one fixed organization (`radius-light`) and owner
+(`radius-light-owner`). Browser forwarding, public origins, device/browser enrollment and installers are out of
+scope.
+
+## Running the service
+
+Requires Node.js 22.18 or later. The service runs from its TypeScript sources.
+
+```sh
+npm install --ignore-scripts
+RADIUS_LIGHT_GATEWAY=http://127.0.0.1:8787 \
+RADIUS_LIGHT_SECRET='a long random secret' \
+RADIUS_LIGHT_STATE_DIR="$HOME/.local/state/radius-light" \
+  ./bin/radius-light.js          # or: npm start
+```
+
+All three variables are required and are read at startup only. To change them, restart the service.
+
+- `RADIUS_LIGHT_GATEWAY`: the origin that agents and p4 use, an `http://` origin on a loopback host: `localhost`, an
+  address in 127.0.0.0/8, or `[::1]`, with a nonzero port (an optional trailing `/`; no credentials, path, query or
+  fragment). The service listens there only: on the literal address, or on both `127.0.0.1` and `::1` for
+  `localhost`. It never listens on a wildcard address. To reach it from another machine, tunnel to that
+  listener.
+- `RADIUS_LIGHT_SECRET`: any nonempty value. If you change it, only management and client authentication change.
+  Agent credentials and outstanding enrollment codes stay valid.
+- `RADIUS_LIGHT_STATE_DIR`: the registry, created with owner-only permissions if missing. Only one service process may
+  use a state directory at a time. A crashed process holds no lock, so the next start works.
+
+The service stops on SIGINT or SIGTERM and closes every connection. Running sessions are not resumed after a restart.
+Agents reconnect with their saved credentials. It exits with status 1 if startup fails, for example because of invalid
+configuration, corrupt or unsupported state, a state directory owned by another process, or an address in use. It also
+exits with status 1 if it cannot write its state while running.
+
+### State
+
+`state.json` is one versioned JSON snapshot. The service replaces it atomically before it confirms any enrollment,
+refresh, code issue or removal. It holds registrations, names, `lastSeenAt`, SHA-256 hashes of credentials and codes
+with their expiry, and removed machine IDs, which are never registered again. It never holds a usable token or code.
+`owner.lock` holds no data: the service keeps an exclusive SQLite lock on it (built-in `node:sqlite`), and the
+operating system releases that lock when the process ends.
+
+Lifetimes: access tokens last 24 hours. Refresh tokens stay valid until the machine is removed. Enrollment codes last
+10 minutes and can be used once.
+
+## Enrolling an agent
+
+`POST /v1/pi/servers/enrollments` (p4's "add machine") returns a code and commands for an already-installed `pi-env`:
+
+```sh
+pi-env install --gateway 'http://127.0.0.1:8787' --code 'XXXXXXXXXXXXXXXXXXXX' --name 'my machine'
+```
+
+To run several agents on one machine, give each its own `--state` directory (and `--service-name`). Complete setup with
+p4 is documented by the integration work.
+
+## Limits
+
+- HTTP request bodies: 16 KiB (`413` beyond).
+- Host control messages: 16 KiB (the host is closed with `1009`).
+- Relayed messages: 32 MiB (the session is closed with `1009`).
+- Sessions per machine: 32, counting pending and active (`503` beyond).
+- Pairing: a client's upgrade waits 5 s for the agent's channel. Results: `504` on timeout, `403` if the agent refuses
+  with 1008, `502` for other refusals, `503` if the host is lost.
+
+## Development
+
+```sh
+npm run check    # type check
+npm test         # service tests: the executable with temporary state under .tmp/ and synthetic agents and clients
+node --test test/relay.test.ts   # one file
+npm run clean    # remove .tmp/
+```
+
+`p4/` is reserved for the p4 plugin. `src/shared.ts` holds the fixed identity and the validation of
+`RADIUS_LIGHT_GATEWAY` and `RADIUS_LIGHT_SECRET`. Both the service and the plugin use it. Importing it has no side
+effects and does not start the service.

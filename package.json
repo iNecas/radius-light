@@ -1,0 +1,27 @@
+{
+	"name": "radius-light",
+	"version": "0.1.0",
+	"private": true,
+	"description": "A local, loopback-only Radius relay for pi-env agents and p4",
+	"type": "module",
+	"bin": {
+		"radius-light": "bin/radius-light.js"
+	},
+	"engines": {
+		"node": ">=22.18.0"
+	},
+	"scripts": {
+		"start": "node bin/radius-light.js",
+		"check": "tsc --noEmit",
+		"test": "node --test --test-concurrency=4 test/*.test.ts",
+		"clean": "node scripts/clean.mjs"
+	},
+	"dependencies": {
+		"ws": "8.21.0"
+	},
+	"devDependencies": {
+		"@types/node": "22.19.19",
+		"@types/ws": "8.18.2",
+		"typescript": "7.0.2"
+	}
+}
