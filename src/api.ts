@@ -35,9 +35,10 @@ export async function handleRequest(request: IncomingMessage, response: ServerRe
 		if (route === "GET /device") return page(response, 200, approvalForm(""));
 		if (route === "POST /device") return await approve(request, response, context);
 		const removal = /^\/v1\/pi\/servers\/([^/]+)\/([^/]+)$/.exec(url.pathname);
-		const managed = route === "GET /v1/pi/servers" || route === "POST /v1/pi/servers/enrollments" || route === "GET /v1/context";
+		const managed = url.pathname === "/mcp" || route === "GET /v1/pi/servers" || route === "POST /v1/pi/servers/enrollments" || route === "GET /v1/context";
 		if (!managed && !(request.method === "DELETE" && removal !== null)) return json(response, 404, error("not_found"));
 		if (!context.authorized(request)) return json(response, 401, error("invalid_token"));
+		if (url.pathname === "/mcp") return await mcp(request, response);
 		if (route === "GET /v1/context") return whoAmI(response);
 		if (route === "GET /v1/pi/servers") return list(url, response, context);
 		if (route === "POST /v1/pi/servers/enrollments") return await enroll(request, response, context);
@@ -47,6 +48,46 @@ export async function handleRequest(request: IncomingMessage, response: ServerRe
 		if (!response.headersSent) json(response, 500, error("internal_error"), true);
 		throw failure;
 	}
+}
+
+/** A sessionless MCP stub for p4's built-in Radius connection: a handshake and no tools. */
+async function mcp(request: IncomingMessage, response: ServerResponse): Promise<void> {
+	// No server-to-client event stream or session to delete.
+	if (request.method !== "POST") {
+		response.writeHead(405, { allow: "POST" }).end();
+		return;
+	}
+	const text = await readBody(request);
+	let body: unknown;
+	try {
+		body = JSON.parse(text);
+	} catch {
+		return json(response, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+	}
+	if (typeof body !== "object" || body === null || Array.isArray(body))
+		return json(response, 400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
+	const { jsonrpc, id, method } = body as { jsonrpc?: unknown; id?: unknown; method?: unknown };
+	if (jsonrpc !== "2.0" || typeof method !== "string" || (id !== undefined && typeof id !== "string" && typeof id !== "number"))
+		return json(response, 400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
+	if (id === undefined) {
+		response.writeHead(202).end();
+		return;
+	}
+	let result: unknown;
+	switch (method) {
+		case "initialize":
+			result = { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "radius-light", version: "0.1.0" } };
+			break;
+		case "tools/list":
+			result = { tools: [] };
+			break;
+		case "ping":
+			result = {};
+			break;
+		default:
+			return json(response, 200, { jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
+	}
+	json(response, 200, { jsonrpc: "2.0", id, result });
 }
 
 /** `GET /v1/pi/servers[?kind=env]`: the registered machines, each online while its agent is connected. */
