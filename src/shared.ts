@@ -5,6 +5,9 @@
 /** The one organization every radius-light installation reports (installations differ by gateway and secret). */
 export const ORGANIZATION_ID = "radius-light";
 
+/** The organization's name, as p4 shows it (its lists require one). */
+export const ORGANIZATION_NAME = "radius-light";
+
 /** The one owner principal: in enrollment responses, p4's `/v1/context` and every client channel announced to an agent. */
 export const OWNER_PRINCIPAL = {
 	kind: "user",

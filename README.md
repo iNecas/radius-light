@@ -13,8 +13,9 @@ removes machines and runs pi-env sessions on them through it. It speaks the wire
 
 - management: `GET /v1/pi/servers?kind=env`, `POST /v1/pi/servers/enrollments`, `DELETE /v1/pi/servers/{organization}/{server}`
 - tokens: `POST /v1/oauth/token` with the enrollment-code and `refresh_token` grants (client `pi-env`), and the
-  device-code and `refresh_token` grants (client `pi-gateway`, p4's sign-in)
-- p4 sign-in: `POST /v1/oauth/device`, the owner's approval page `/device`, and `GET /v1/context`
+  device-code, `authorization_code` and `refresh_token` grants (client `pi-gateway`, p4's sign-in)
+- p4 sign-in: `GET /v1/oauth` (the browser flow's discovery), the authorization page `/authorize` (with the
+  `authorization_code` grant it mints), `POST /v1/oauth/device`, the owner's approval page `/device`, and `GET /v1/context`
 - relay: `pi-server.host.v5` and `pi-server.client.v2` on `/v1/servers/{id}/connect`, `pi-server.channel.v1` on
   `/v1/servers/{id}/channels/{connection}`
 
@@ -38,7 +39,7 @@ npm start
 On p4 side, let the app know about the radius-light:
 
 ```sh
-export P4_RADIUS_GATEWAY="${RADIUS_LIGHT_GATEWAY}"
+export PI_ROAM_RADIUS_GATEWAY="${RADIUS_LIGHT_GATEWAY}"
 ```
 
 All three variables are required and are read at startup only. To change them, restart the service.
@@ -71,10 +72,16 @@ Lifetimes: access tokens last 24 hours. Refresh tokens stay valid until the mach
 
 ## Signing p4 in
 
-Start p4 with `P4_RADIUS_GATEWAY` set to the relay's gateway, written as p4 accepts it: `http://localhost:<port>`,
+Start p4 with `PI_ROAM_RADIUS_GATEWAY` set to the relay's gateway, written as p4 accepts it: `http://localhost:<port>`,
 `http://127.0.0.1:<port>` or `http://[::1]:<port>` (p4 accepts no other loopback spelling). Then use p4's existing Radius
-sign-in; sign out of a hosted Radius account first, since a saved sign-in keeps its own gateway. p4 shows a code and a
-link to the relay's `/device` page. Open it, enter the code and `RADIUS_LIGHT_SECRET`, and approve.
+sign-in; sign out of a hosted Radius account first, since a saved sign-in keeps its own gateway. p4 offers two methods:
+
+- **Sign in with browser** (the default): p4 discovers the relay's OAuth config at `GET /v1/oauth` and opens its
+  `/authorize` page. Enter `RADIUS_LIGHT_SECRET` there and approve: the browser returns to p4 (its loopback callback
+  address), which exchanges the single-use authorization code for the shared secret. The code is bound to the return
+  address p4 named and to its PKCE verifier, and lasts 10 minutes.
+- **Sign in with device code**: p4 shows a code and a link to the relay's `/device` page. Open it, enter the code and
+  `RADIUS_LIGHT_SECRET`, and approve.
 
 - What p4 gets is the shared secret itself, as both its access and refresh token, with a 24-hour refresh interval. A
   refresh succeeds while the refresh token is the current secret; the secret does not expire.
@@ -82,7 +89,12 @@ link to the relay's `/device` page. Open it, enter the code and `RADIUS_LIGHT_SE
   A completed sign-in survives restarts, since p4 keeps the secret.
 - Changing `RADIUS_LIGHT_SECRET` signs p4 out: sign in again. Agents keep their credentials.
 - p4's Sign out forgets the secret in p4 only; nothing is revoked at the relay.
-- The approval page uses no scripts and accepts the code and secret only in its form's POST body, from its own origin.
+- The approval pages use no scripts and accept the code (the device flow) or the secret only in their forms' POST
+  bodies, from their own origin. The browser flow's approval page carries an unguessable request handle in a hidden
+  field instead of echoing the sign-in's parameters back into the page. Its form may also end on a loopback address
+  (`form-action` lists `http://localhost:*` and `http://127.0.0.1:*` on any port, and the same over `https`): its
+  approval sends the browser back to p4's callback there, and a browser checks a form submission's redirects against
+  `form-action` too — Chrome reports that block as a violation of the form's own action URL.
 - The relay serves no models or backups: after signing in, turn off **Add Radius models to Pi** in p4's Settings and
   leave Radius backups unconfigured.
 
@@ -116,5 +128,5 @@ npm run clean    # remove .tmp/
 ```
 
 `src/shared.ts` holds the fixed identity and the validation of `RADIUS_LIGHT_GATEWAY` and `RADIUS_LIGHT_SECRET`.
-Importing it has no side effects and does not start the service. `src/sign-ins.ts` keeps p4's pending sign-in attempts;
-`src/api.ts` serves their endpoints and the approval page.
+Importing it has no side effects and does not start the service. `src/sign-ins.ts` keeps p4's pending sign-in attempts
+(device and browser); `src/api.ts` serves their endpoints and the approval pages.

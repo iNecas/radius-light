@@ -1,12 +1,13 @@
 // The HTTP API: the owner's management requests (list, enroll, remove machines; JSON, authenticated by the shared
 // secret), the OAuth token endpoint (form-encoded) for agents (client `pi-env`: enrollment-code redemption and refresh)
-// and for p4 (client `pi-gateway`: device-code sign-in and refresh), and p4's sign-in surface: starting a device
-// sign-in, the owner's approval page `/device`, and who the shared secret is (`/v1/context`). Field spellings and grant
-// names are those of Radius, which p4 and pi-env already speak. p4's credential is the shared secret itself.
+// and for p4 (client `pi-gateway`: device-code and browser sign-ins and refresh), and p4's sign-in surface: the OAuth
+// config `GET /v1/oauth` points at, the browser flow's authorization page `/authorize`, the device flow's start and the
+// owner's approval page `/device`, and who the shared secret is (`/v1/context`). Field spellings and grant names are
+// those of Radius, which p4 and pi-env already speak. p4's credential is the shared secret itself.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Relay } from "./relay.ts";
-import { ORGANIZATION_ID, OWNER_PRINCIPAL } from "./shared.ts";
+import { ORGANIZATION_ID, ORGANIZATION_NAME, OWNER_PRINCIPAL } from "./shared.ts";
 import { SIGN_IN_SECONDS, type SignIns } from "./sign-ins.ts";
 import { ACCESS_TOKEN_SECONDS, isMachineName, isServerId, type Store } from "./store.ts";
 
@@ -31,7 +32,10 @@ export async function handleRequest(request: IncomingMessage, response: ServerRe
 	const route = `${request.method} ${url.pathname}`;
 	try {
 		if (route === "POST /v1/oauth/token") return await token(request, response, context);
+		if (route === "GET /v1/oauth") return discovery(response, context);
 		if (route === "POST /v1/oauth/device") return await startSignIn(request, response, context);
+		if (route === "GET /authorize") return authorizePage(url, response, context);
+		if (route === "POST /authorize") return await approveBrowser(request, response, context);
 		if (route === "GET /device") return page(response, 200, approvalForm(""));
 		if (route === "POST /device") return await approve(request, response, context);
 		const removal = /^\/v1\/pi\/servers\/([^/]+)\/([^/]+)$/.exec(url.pathname);
@@ -99,7 +103,7 @@ function list(url: URL, response: ServerResponse, context: ApiContext): void {
 			serverId: machine.serverId,
 			kind: "env",
 			...(machine.name === undefined ? {} : { name: machine.name }),
-			organization: { id: ORGANIZATION_ID },
+			organization: { id: ORGANIZATION_ID, name: ORGANIZATION_NAME },
 			status: context.relay.online(machine.serverId) ? "online" : "offline",
 			lastSeenAt: machine.lastSeenAt,
 		})),
@@ -188,6 +192,80 @@ function agentToken(form: URLSearchParams, response: ServerResponse, context: Ap
 const OWNER_CLIENT = "pi-gateway";
 const OWNER_SCOPES = new Set(["gateway", "offline_access"]);
 
+/** `GET /v1/oauth`: p4's browser sign-in discovers its authorization page here. */
+function discovery(response: ServerResponse, context: ApiContext): void {
+	json(response, 200, { authorizationEndpoint: `${context.gateway}/authorize` });
+}
+
+/** What p4's authorize URL asks for: its return address, PKCE challenge and state; anything else: `undefined`. */
+type BrowserAsk = { readonly redirect: string; readonly challenge: string; readonly state: string };
+
+/** The browser sign-in p4's authorize URL asks for; `undefined` when it is not one p4 (or its like) sends. */
+function browserAsk(url: URL): BrowserAsk | undefined {
+	const ask = url.searchParams;
+	if (ask.get("response_type") !== "code" || ask.get("client_id") !== OWNER_CLIENT) return undefined;
+	const scope = ask.get("scope");
+	if (scope === null || (scope !== undefined && !scope.split(" ").every((part) => OWNER_SCOPES.has(part))))
+		return undefined;
+	const redirect = ask.get("redirect_uri");
+	if (redirect === null || !isLoopbackHttpUrl(redirect)) return undefined;
+	const challenge = ask.get("code_challenge");
+	if (challenge === null || !/^[A-Za-z0-9-_]{43,128}$/.test(challenge)) return undefined;
+	if (ask.get("code_challenge_method") !== "S256") return undefined;
+	return { redirect, challenge, state: ask.get("state") ?? "" };
+}
+
+/** Whether `text` is an `http`/`https` address on a loopback host, as p4's callback addresses are. */
+function isLoopbackHttpUrl(text: string): boolean {
+	let address: URL;
+	try {
+		address = new URL(text);
+	} catch {
+		return false;
+	}
+	if (address.protocol !== "http:" && address.protocol !== "https:") return false;
+	if (address.username !== "" || address.password !== "") return false;
+	const host = address.hostname.toLowerCase();
+	return host === "localhost" || host === "[::1]" || (/^127(\.\d{1,3}){3}$/.test(host) && isLocalIPv4(host));
+}
+
+/** Whether `host` is a loopback IPv4 address (an integer in 127.0.0.0/8). */
+function isLocalIPv4(host: string): boolean {
+	const [first] = host.split(".").map(Number);
+	return first === 127;
+}
+
+/** `GET /authorize` (client `pi-gateway`): p4's browser sign-in opens here; the owner approves it with the secret. */
+function authorizePage(url: URL, response: ServerResponse, context: ApiContext): void {
+	const ask = browserAsk(url);
+	if (ask === undefined) return page(response, 400, browserForm("", NOT_A_P4_SIGN_IN), LOOPBACK_FORM_ACTION);
+	page(response, 200, browserForm(context.signIns.startBrowser(ask.redirect, ask.challenge, ask.state), ""), LOOPBACK_FORM_ACTION);
+}
+
+/**
+ * `POST /authorize` `request`, `secret`: the owner approves a p4 browser sign-in. Only from the page itself (a
+ * browser's `Origin`, when sent, must be the gateway). The secret is checked first, so a wrong one tells nothing about
+ * the attempt; neither is ever written back. Approval sends the browser back to the address the sign-in named, with
+ * its authorization code and state.
+ */
+async function approveBrowser(request: IncomingMessage, response: ServerResponse, context: ApiContext): Promise<void> {
+	const origin = request.headers.origin;
+	const form = await readForm(request);
+	const handle = form === undefined ? undefined : field(form, "request");
+	const secret = form === undefined ? undefined : field(form, "secret");
+	const retry = typeof handle === "string" && context.signIns.pendingBrowser(handle) ? handle : "";
+	if (origin !== undefined && origin !== context.gateway)
+		return page(response, 403, browserForm("", OTHER_ORIGIN), LOOPBACK_FORM_ACTION);
+	if (typeof handle !== "string" || typeof secret !== "string" || !context.isSecret(secret))
+		return page(response, 400, browserForm(retry, NOT_VALID), LOOPBACK_FORM_ACTION);
+	const approved = context.signIns.approveBrowser(handle);
+	if (approved === undefined) return page(response, 400, browserForm(retry, NOT_VALID), LOOPBACK_FORM_ACTION);
+	const back = new URL(approved.redirect);
+	back.searchParams.set("code", approved.code);
+	back.searchParams.set("state", approved.state);
+	response.writeHead(302, { location: back.href, "cache-control": "no-store" }).end();
+}
+
 /** `POST /v1/oauth/device` (client `pi-gateway`): starts a p4 sign-in the owner approves at `/device`. */
 async function startSignIn(request: IncomingMessage, response: ServerResponse, context: ApiContext): Promise<void> {
 	const form = await readForm(request);
@@ -211,7 +289,7 @@ const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 /** How often p4 is told to refresh. The shared secret it gets does not expire; p4 refreshes on this schedule. */
 const OWNER_REFRESH_SECONDS = 24 * 60 * 60;
 
-/** p4's token request: redeems an approved device sign-in or refreshes; either yields the current shared secret. */
+/** p4's token request: redeems an approved sign-in (device or browser) or refreshes; either yields the current shared secret. */
 function ownerToken(form: URLSearchParams, response: ServerResponse, context: ApiContext): void {
 	const grant = field(form, "grant_type");
 	const credential = { access_token: context.secret, refresh_token: context.secret, token_type: "Bearer", expires_in: OWNER_REFRESH_SECONDS };
@@ -223,6 +301,17 @@ function ownerToken(form: URLSearchParams, response: ServerResponse, context: Ap
 		if (poll === "pending") return oauthError(response, "authorization_pending", "the sign-in is not approved yet");
 		if (poll === "expired") return oauthError(response, "expired_token", "the sign-in expired");
 		return oauthError(response, "invalid_grant", "the device code is not valid");
+	}
+	if (grant === "authorization_code") {
+		const code = field(form, "code");
+		const redirect = field(form, "redirect_uri");
+		const verifier = field(form, "code_verifier");
+		if (!code || !redirect || !verifier)
+			return oauthError(response, "invalid_request", "code, redirect_uri and code_verifier are required");
+		const exchange = context.signIns.exchange(code, redirect, verifier);
+		if (exchange === "granted") return json(response, 200, credential);
+		if (exchange === "expired") return oauthError(response, "expired_token", "the sign-in expired");
+		return oauthError(response, "invalid_grant", "the code is not valid");
 	}
 	if (grant === "refresh_token") {
 		const refreshToken = field(form, "refresh_token");
@@ -238,7 +327,7 @@ function ownerToken(form: URLSearchParams, response: ServerResponse, context: Ap
 function whoAmI(response: ServerResponse): void {
 	json(response, 200, {
 		actor: { principal_id: OWNER_PRINCIPAL.id, principal_kind: OWNER_PRINCIPAL.kind },
-		organization: { id: ORGANIZATION_ID },
+		organization: { id: ORGANIZATION_ID, name: ORGANIZATION_NAME },
 	});
 }
 
@@ -310,7 +399,13 @@ function json(response: ServerResponse, status: number, body: unknown, close = f
 }
 
 const NOT_VALID = "The code or the secret is not valid.";
+const NOT_A_P4_SIGN_IN = "This address does not carry a sign-in p4 started. Start the sign-in in p4 and open the address it shows.";
 const OTHER_ORIGIN = "Open the address p4 showed and approve there.";
+
+/** What the browser approval page's form may submit to: itself and the loopback addresses its approval sends the
+ * browser back to (as `browserAsk` checked them to be, over `http` or `https`, on any port). A browser checks a form
+ * submission's redirects against `form-action` too; `::1` needs no entry, as no callback of p4's flows uses it. */
+const LOOPBACK_FORM_ACTION = "'self' http://localhost:* http://127.0.0.1:* https://localhost:* https://127.0.0.1:*";
 
 /** The approval page, with `problem` (a fixed text, never request input) above the form when there is one. */
 function approvalForm(problem: string): string {
@@ -328,12 +423,28 @@ ${problem === "" ? "" : `<p class="problem">${problem}</p>\n`}<form method="post
 const APPROVED = `<h1>Sign-in approved</h1>
 <p>Return to p4: it finishes signing in within a few seconds.</p>`;
 
-/** Answers with an HTML page around `body`: no scripts, no framing, never cached. */
-function page(response: ServerResponse, status: number, body: string): void {
+/** The browser sign-in's approval page, with `problem` (a fixed text, never request input) above the form when there is
+ * one; `handle` empty: no form (nothing to approve). */
+function browserForm(handle: string, problem: string): string {
+	return `<h1>Approve a p4 sign-in</h1>
+<p>A p4 Pi asks to sign in to this radius-light relay. Enter the relay's shared secret
+(<code>RADIUS_LIGHT_SECRET</code>). Approving gives that Pi the shared secret: it can then manage the relay's
+machines and open sessions on them.</p>
+${problem === "" ? "" : `<p class="problem">${problem}</p>\n`}${handle === "" ? "" : `<form method="post" action="/authorize">
+<input type="hidden" name="request" value="${handle}">
+<label>Shared secret <input name="secret" type="password" required autocomplete="off"></label>
+<button type="submit">Approve</button>
+</form>`}`;
+}
+
+/** Answers with an HTML page around `body`: no scripts, no framing, never cached. `formAction` widens what the
+ * page's forms may submit to (the browser approval page's `LOOPBACK_FORM_ACTION`, since its approval sends the
+ * browser back to a loopback address and a browser checks a form submission's redirects against `form-action`). */
+function page(response: ServerResponse, status: number, body: string, formAction = "'self'"): void {
 	response.writeHead(status, {
 		"content-type": "text/html; charset=utf-8",
 		"cache-control": "no-store",
-		"content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+		"content-security-policy": `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`,
 		"x-frame-options": "DENY",
 		"x-content-type-options": "nosniff",
 		// `no-referrer` also makes a browser's form POST carry `Origin: null`, failing our same-origin check.

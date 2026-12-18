@@ -53,6 +53,8 @@ describe("device sign-in", () => {
 			const form = await fetch(started.verification_uri);
 			assert.equal(form.status, 200);
 			assert.match(form.headers.get("content-security-policy") ?? "", /default-src 'none'/);
+			// The device approval stays on its own page: its form may submit nowhere else.
+			assert.match(form.headers.get("content-security-policy") ?? "", /form-action 'self';/);
 			// Browsers send `Origin: null` on form POSTs under `no-referrer`, even to this same origin.
 			assert.equal(form.headers.get("referrer-policy"), "same-origin");
 			assert.match(await form.text(), /<form method="post" action="\/device">/);
@@ -72,6 +74,7 @@ describe("device sign-in", () => {
 			assert.equal(context.status, 200);
 			assert.equal(context.body.actor.principal_id, "radius-light-owner");
 			assert.equal(context.body.organization.id, "radius-light");
+			assert.equal(context.body.organization.name, "radius-light");
 			const refreshed = await refreshAsP4(service, granted.body.refresh_token);
 			assert.deepEqual(refreshed.body, granted.body);
 			assert.ok(!service.stderr().includes(service.secret));

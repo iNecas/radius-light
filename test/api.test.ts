@@ -47,7 +47,7 @@ describe("enrollment", () => {
 			const listing = await request(service, "GET", "/v1/pi/servers?kind=env");
 			assert.deepEqual(
 				listing.body.servers.map(({ lastSeenAt, ...server }: { lastSeenAt: string }) => server),
-				[{ serverId, kind: "env", name: "hint", organization: { id: "radius-light" }, status: "offline" }],
+				[{ serverId, kind: "env", name: "hint", organization: { id: "radius-light", name: "radius-light" }, status: "offline" }],
 			);
 		} finally {
 			await service.stop();
