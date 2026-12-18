@@ -12,6 +12,7 @@ import {
 	type Host,
 	nextMessage,
 	openChannel,
+	openChannelWithTicket,
 	openClient,
 	pair,
 	register,
@@ -122,6 +123,76 @@ describe("pairing", () => {
 });
 
 describe("host protocol", () => {
+	it("speaks host v6, picking the newest offered", async () => {
+		for (const offered of [
+			["pi-server.host.v6"],
+			["pi-server.host.v5", "pi-server.host.v6"],
+			["pi-server.host.v6", "pi-server.host.v5"],
+		]) {
+			const machine = await register(service);
+			const host = await connectHost(service, machine, { protocol: offered });
+			assert.equal(host.socket.protocol, "pi-server.host.v6");
+			host.socket.close();
+		}
+		const machine = await register(service);
+		const v5 = await connectHost(service, machine);
+		assert.equal(v5.socket.protocol, "pi-server.host.v5");
+		v5.socket.close();
+		await assert.rejects(connectHost(service, machine, { protocol: "pi-server.host.v4" }), { status: 400 });
+	});
+
+	it("pairs a ticketed host's channels by single-use ticket, and keeps the bearer path open", async () => {
+		const machine = await register(service);
+		const host = await connectHost(service, machine, { protocol: "pi-server.host.v6", tickets: true });
+		const clientOpening = openClient(service, machine.serverId);
+		const announced = await host.next("connection_open");
+		assert.ok(typeof announced.channel_ticket === "string");
+		const { connection_id: id, channel_ticket: ticket } = announced;
+		// A ticket the relay did not issue is refused; the agent may retry with its bearer.
+		assert.equal((await openChannelWithTicket(service, machine.serverId, id, `wrong-${ticket}`)).status, 401);
+		const channel = (await openChannelWithTicket(service, machine.serverId, id, ticket)).socket!;
+		const client = (await clientOpening).socket!;
+		client.send("over v6");
+		assert.deepEqual(await nextMessage(channel), { data: Buffer.from("over v6"), binary: false });
+		// The ticket is spent with the pairing: a second use is refused.
+		assert.equal((await openChannelWithTicket(service, machine.serverId, id, ticket)).status, 401);
+		const bearerOpening = openClient(service, machine.serverId);
+		const second = await host.next("connection_open");
+		assert.ok(typeof second.channel_ticket === "string");
+		// A host that asked for tickets may still pair by bearer, as one retrying a refused ticketed upgrade does.
+		const byBearer = (await openChannel(service, machine, second.connection_id)).socket!;
+		assert.ok((await bearerOpening).socket !== undefined);
+		byBearer.close();
+		client.close();
+		host.socket.close();
+	});
+
+	it("pairs a v6 host's channels by bearer when it did not ask for tickets", async () => {
+		const machine = await register(service);
+		const host = await connectHost(service, machine, { protocol: "pi-server.host.v6" });
+		const clientOpening = openClient(service, machine.serverId);
+		const announced = await host.next("connection_open");
+		assert.equal(announced.channel_ticket, undefined);
+		const channel = (await openChannel(service, machine, announced.connection_id)).socket!;
+		assert.ok((await clientOpening).socket !== undefined);
+		channel.close();
+		host.socket.close();
+	});
+
+	it("releases a spent ticket with its session", async () => {
+		const machine = await register(service);
+		const host = await connectHost(service, machine, { protocol: "pi-server.host.v6", tickets: true });
+		// A client's upgrade waits for its agent channel; its socket is terminated before it opens.
+		const url = `${service.gateway.replace("http:", "ws:")}/v1/servers/${machine.serverId}/connect`;
+		const client = new WebSocket(url, "pi-server.client.v2", { headers: { authorization: `Bearer ${service.secret}` } });
+		client.on("error", () => {});
+		const { connection_id: id, channel_ticket: ticket } = await host.next("connection_open");
+		client.terminate();
+		assert.equal((await host.next("connection_close")).connection_id, id);
+		assert.equal((await openChannelWithTicket(service, machine.serverId, id, ticket)).status, 401);
+		host.socket.close();
+	});
+
 	it("enforces one host per machine unless replacing", async () => {
 		const machine = await register(service);
 		const host = await connectHost(service, machine);

@@ -16,8 +16,10 @@ removes machines and runs pi-env sessions on them through it. It speaks the wire
   device-code, `authorization_code` and `refresh_token` grants (client `pi-gateway`, p4's sign-in)
 - p4 sign-in: `GET /v1/oauth` (the browser flow's discovery), the authorization page `/authorize` (with the
   `authorization_code` grant it mints), `POST /v1/oauth/device`, the owner's approval page `/device`, and `GET /v1/context`
-- relay: `pi-server.host.v5` and `pi-server.client.v2` on `/v1/servers/{id}/connect`, `pi-server.channel.v1` on
-  `/v1/servers/{id}/channels/{connection}`
+- relay: `pi-server.host.v6` (and `pi-server.host.v5`, the newest a host offers wins) and `pi-server.client.v2` on
+  `/v1/servers/{id}/connect`, `pi-server.channel.v1` on `/v1/servers/{id}/channels/{connection}`; a host that asks for
+  channel tickets (`?channel_tickets=1`) gets a single-use one in each `connection_open` and pairs its channel socket by
+  the `x-radius-channel-ticket` header, without a bearer
 
 The shared secret authenticates management requests and client channels. Agents get their own machine-bound
 credentials when they redeem an enrollment code. There is one fixed organization (`radius-light`) and owner

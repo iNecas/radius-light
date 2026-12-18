@@ -163,11 +163,18 @@ export async function register(service: Running, name?: string): Promise<Machine
 /** An opened WebSocket, or the status its upgrade was refused with. */
 export type Opened = { socket: WebSocket; status?: undefined } | { socket?: undefined; status: number };
 
-/** Opens a WebSocket to `path` offering `protocol` with `token` as bearer. */
-export function open(service: Running, path: string, protocol: string, token: string | null): Promise<Opened> {
+/** Opens a WebSocket to `path` offering `protocol` with `token` as bearer and any extra `headers`. */
+export function open(
+	service: Running,
+	path: string,
+	protocol: string | readonly string[],
+	token: string | null,
+	headers: Record<string, string> = {},
+): Promise<Opened> {
 	const url = `${service.gateway.replace("http:", "ws:")}${path}`;
-	const headers = token === null ? {} : { authorization: `Bearer ${token}` };
-	const socket = new WebSocket(url, protocol, { headers, maxPayload: 64 * 1024 * 1024 });
+	const auth = token === null ? {} : { authorization: `Bearer ${token}` };
+	const offered: string | string[] = typeof protocol === "string" ? protocol : [...protocol];
+	const socket = new WebSocket(url, offered, { headers: { ...auth, ...headers }, maxPayload: 64 * 1024 * 1024 });
 	return new Promise((resolve, reject) => {
 		socket.once("open", () => resolve({ socket }));
 		socket.once("unexpected-response", (_request, response) => {
@@ -192,11 +199,15 @@ export type Host = {
 export async function connectHost(
 	service: Running,
 	machine: Machine,
-	options: { replace?: boolean; name?: string; token?: string } = {},
+	options: { replace?: boolean; name?: string; token?: string; protocol?: string | readonly string[]; tickets?: boolean } = {},
 ): Promise<Host> {
-	const query = new URLSearchParams({ ...(options.replace ? { replace: "1" } : {}), ...(options.name ? { name: options.name } : {}) });
+	const query = new URLSearchParams({
+		...(options.replace ? { replace: "1" } : {}),
+		...(options.name ? { name: options.name } : {}),
+		...(options.tickets ? { channel_tickets: "1" } : {}),
+	});
 	const path = `/v1/servers/${machine.serverId}/connect${query.size > 0 ? `?${query}` : ""}`;
-	const opened = await open(service, path, "pi-server.host.v5", options.token ?? machine.access);
+	const opened = await open(service, path, options.protocol ?? "pi-server.host.v5", options.token ?? machine.access);
 	if (opened.socket === undefined) throw Object.assign(new Error(`host refused: ${opened.status}`), { status: opened.status });
 	return host(opened.socket);
 }
@@ -241,6 +252,13 @@ export function openClient(service: Running, serverId: string, token: string | n
 /** Opens the agent's channel socket for connection `id`. */
 export function openChannel(service: Running, machine: Machine, id: string, token = machine.access): Promise<Opened> {
 	return open(service, `/v1/servers/${machine.serverId}/channels/${id}`, "pi-server.channel.v1", token);
+}
+
+/** Opens the agent's channel socket for connection `id`, paired by the relay's single-use `ticket` instead of a bearer. */
+export function openChannelWithTicket(service: Running, serverId: string, id: string, ticket: string): Promise<Opened> {
+	return open(service, `/v1/servers/${serverId}/channels/${id}`, "pi-server.channel.v1", null, {
+		"x-radius-channel-ticket": ticket,
+	});
 }
 
 /** A client paired with its agent channel through `host`. */

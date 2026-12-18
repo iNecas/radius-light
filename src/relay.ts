@@ -1,7 +1,10 @@
-// The relay: agents' host sockets (`pi-server.host.v5`), clients' channels (`pi-server.client.v2`) and agents' channel
-// sockets (`pi-server.channel.v1`). A client's upgrade is announced to its machine's current host as a pending session;
-// the agent's matching channel socket completes it, and from then on the two sockets are piped unchanged (message
-// boundaries, text and binary, close codes) with backpressure. The relay never reads the pi-env stream itself.
+// The relay: agents' host sockets (`pi-server.host.v6`, falling back to `pi-server.host.v5`), clients' channels
+// (`pi-server.client.v2`) and agents' channel sockets (`pi-server.channel.v1`). A client's upgrade is announced to its
+// machine's current host as a pending session; the agent's matching channel socket completes it, and from then on the
+// two sockets are piped unchanged (message boundaries, text and binary, close codes) with backpressure. The relay
+// never reads the pi-env stream itself. A host that asks for channel tickets (`?channel_tickets=1`) gets a single-use
+// one in each `connection_open` and pairs its channel socket by it (the `x-radius-channel-ticket` header), without a
+// bearer; the bearer path stays open to every host.
 
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage } from "node:http";
@@ -9,7 +12,7 @@ import { STATUS_CODES } from "node:http";
 import type { Duplex } from "node:stream";
 import { type RawData, WebSocket, WebSocketServer } from "ws";
 import { OWNER_PRINCIPAL } from "./shared.ts";
-import { isMachineName, type Store } from "./store.ts";
+import { isMachineName, newToken, type Store } from "./store.ts";
 
 /** How the relay checks the shared secret and reports what happens. */
 export type RelayContext = {
@@ -28,9 +31,11 @@ export class Relay {
 	readonly #hosts = new Map<string, Host>();
 	/** Sessions announced to a host whose channel socket has not arrived yet, by connection ID. */
 	readonly #pending = new Map<string, Session>();
-	readonly #hostServer = socketServer(HOST_PROTOCOL, MAX_CONTROL_BYTES);
-	readonly #clientServer = socketServer(CLIENT_PROTOCOL, MAX_MESSAGE_BYTES);
-	readonly #channelServer = socketServer(CHANNEL_PROTOCOL, MAX_MESSAGE_BYTES);
+	/** The single-use ticket of each pending session announced to a host that asked for them. */
+	readonly #tickets = new Map<string, Session>();
+	readonly #hostServer = socketServer(HOST_PROTOCOLS, MAX_CONTROL_BYTES);
+	readonly #clientServer = socketServer([CLIENT_PROTOCOL], MAX_MESSAGE_BYTES);
+	readonly #channelServer = socketServer([CHANNEL_PROTOCOL], MAX_MESSAGE_BYTES);
 	readonly #heartbeat: NodeJS.Timeout;
 
 	constructor(context: RelayContext) {
@@ -47,9 +52,9 @@ export class Relay {
 		const channel = /^\/v1\/servers\/([^/]+)\/channels\/([^/]+)$/.exec(path);
 		if (connect !== null) {
 			const serverId = connect[1] ?? "";
-			const host = protocols.has(HOST_PROTOCOL);
-			if (host === protocols.has(CLIENT_PROTOCOL)) return refuse(socket, 400, "unsupported_protocol");
-			if (host) return this.#acceptHost(request, socket, head, serverId);
+			const host = HOST_PROTOCOLS.find((protocol) => protocols.has(protocol));
+			if ((host !== undefined) === protocols.has(CLIENT_PROTOCOL)) return refuse(socket, 400, "unsupported_protocol");
+			if (host !== undefined) return this.#acceptHost(request, socket, head, serverId);
 			return this.#announceClient(request, socket, head, serverId);
 		}
 		if (channel !== null) {
@@ -99,10 +104,11 @@ export class Relay {
 		const query = new URL(request.url ?? "/", "http://relay").searchParams;
 		const name = query.get("name") ?? undefined;
 		if (name !== undefined && !isMachineName(name)) return refuse(socket, 400, "invalid_name");
+		const tickets = query.get("channel_tickets") === "1";
 		const previous = this.#hosts.get(serverId);
 		if (previous !== undefined && query.get("replace") !== "1") return refuse(socket, 409, "host_already_connected");
 		this.#hostServer.handleUpgrade(request, socket, head, (ws) => {
-			const host: Host = { serverId, socket: ws, sessions: new Set(), lastInbound: Date.now(), lastPing: 0 };
+			const host: Host = { serverId, socket: ws, sessions: new Set(), lastInbound: Date.now(), lastPing: 0, tickets };
 			const replaced = this.#hosts.get(serverId);
 			this.#hosts.set(serverId, host);
 			if (replaced !== undefined) {
@@ -127,11 +133,13 @@ export class Relay {
 		if (host === undefined) return refuse(socket, 503, "server_offline");
 		if (host.sessions.size >= MAX_SESSIONS) return refuse(socket, 503, "too_many_sessions");
 		const id = randomUUID();
+		const ticket = host.tickets ? newToken("rlt") : undefined;
 		const pending: Pending = { kind: "pending", request, socket, head, timer: undefined };
-		const session: Session = { id, host, state: pending };
+		const session: Session = { id, host, state: pending, ticket };
 		pending.timer = setTimeout(() => this.#failPending(session, 504, "pairing_timeout", true), PAIRING_TIMEOUT_MS);
 		host.sessions.add(session);
 		this.#pending.set(id, session);
+		if (ticket !== undefined) this.#tickets.set(ticket, session);
 		// Nothing reads a waiting upgrade, so it is read here to notice a client that goes away; bytes sent before the
 		// upgrade completes are kept for the WebSocket.
 		socket.on("data", (chunk: Buffer) => {
@@ -140,20 +148,42 @@ export class Relay {
 		});
 		socket.on("close", () => this.#clientGone(session));
 		socket.on("end", () => socket.destroy());
-		send(host, { version: 2, type: "connection_open", connection_id: id, kind: "ws", principal: OWNER_PRINCIPAL });
+		send(host, {
+			version: 2,
+			type: "connection_open",
+			connection_id: id,
+			kind: "ws",
+			principal: OWNER_PRINCIPAL,
+			...(ticket === undefined ? {} : { channel_ticket: ticket }),
+		});
 	}
 
-	/** An agent's channel socket for a pending session of machine `serverId` and its current host. */
+	/**
+	 * An agent's channel socket for a pending session of machine `serverId` and its current host: paired by the relay's
+	 * single-use ticket when it carries one (a host that asked for tickets), else by that machine's access token and the
+	 * connection id in its path. A ticket the relay did not issue, or whose session is gone, is refused so the agent
+	 * retries with its bearer; a spent ticket is refused the same way.
+	 */
 	#acceptChannel(request: IncomingMessage, socket: Duplex, head: Buffer, serverId: string, id: string): void {
-		const refusal = this.#machineRefusal(request, serverId);
-		if (refusal !== undefined) return refuse(socket, refusal.status, refusal.code);
-		const session = this.#pending.get(id);
+		const ticket = channelTicket(request);
+		const byTicket = ticket === undefined ? undefined : this.#tickets.get(ticket);
+		if (
+			ticket !== undefined &&
+			(byTicket === undefined || byTicket.state.kind !== "pending" || byTicket.host.serverId !== serverId || byTicket.id !== id)
+		)
+			return refuse(socket, 401, "invalid_ticket");
+		if (ticket === undefined) {
+			const refusal = this.#machineRefusal(request, serverId);
+			if (refusal !== undefined) return refuse(socket, refusal.status, refusal.code);
+		}
+		const session = byTicket ?? this.#pending.get(id);
 		if (session === undefined || session.state.kind !== "pending") return refuse(socket, 404, "channel_not_found");
 		// The channel must come from the machine and the host generation the session was announced to.
 		if (session.host.serverId !== serverId || this.#hosts.get(serverId) !== session.host)
 			return refuse(socket, 404, "channel_not_found");
 		const pending = session.state;
 		this.#pending.delete(id);
+		if (session.ticket !== undefined) this.#tickets.delete(session.ticket);
 		clearTimeout(pending.timer);
 		// `ws` attaches its own reader synchronously below; the bytes read so far go with `pending.head`.
 		pending.socket.removeAllListeners("data");
@@ -265,6 +295,7 @@ export class Relay {
 		session.state = { kind: "ended" };
 		session.host.sessions.delete(session);
 		this.#pending.delete(session.id);
+		if (session.ticket !== undefined) this.#tickets.delete(session.ticket);
 	}
 
 	/** Pings hosts idle for HEARTBEAT_IDLE_MS; cuts those silent for HEARTBEAT_TIMEOUT_MS. */
@@ -287,12 +318,20 @@ type Host = {
 	readonly socket: WebSocket;
 	/** Its pending and active sessions. */
 	readonly sessions: Set<Session>;
+	/** Whether it asked for single-use channel tickets. */
+	readonly tickets: boolean;
 	lastInbound: number;
 	lastPing: number;
 };
 
 /** A client's session with a host, from its announcement until either side closes. */
-type Session = { readonly id: string; readonly host: Host; state: Pending | Active | { kind: "ended" } };
+type Session = {
+	readonly id: string;
+	readonly host: Host;
+	state: Pending | Active | { kind: "ended" };
+	/** The relay's single-use ticket the announcement carried, when its host asked for one. */
+	readonly ticket: string | undefined;
+};
 
 type Pending = {
 	kind: "pending";
@@ -304,7 +343,8 @@ type Pending = {
 
 type Active = { kind: "active"; readonly client: WebSocket; readonly channel: WebSocket };
 
-const HOST_PROTOCOL = "pi-server.host.v5";
+/** The host subprotocols, newest first: the relay speaks the newest a host offers. */
+const HOST_PROTOCOLS = ["pi-server.host.v6", "pi-server.host.v5"] as const;
 const CLIENT_PROTOCOL = "pi-server.client.v2";
 const CHANNEL_PROTOCOL = "pi-server.channel.v1";
 /** The largest host control message; a larger one closes the host with 1009. */
@@ -330,9 +370,15 @@ const SESSION_ENDS = {
 	shutdown: { code: 1001, reason: "Relay shutting down" },
 } as const;
 
-/** A WebSocket server for upgrades routed to it, speaking `protocol` with messages of at most `maxPayload` bytes. */
-function socketServer(protocol: string, maxPayload: number): WebSocketServer {
-	return new WebSocketServer({ noServer: true, maxPayload, perMessageDeflate: false, handleProtocols: () => protocol });
+/** A WebSocket server for upgrades routed to it, speaking the newest of `protocols` offered, with messages of at
+ * most `maxPayload` bytes. */
+function socketServer(protocols: readonly string[], maxPayload: number): WebSocketServer {
+	return new WebSocketServer({
+		noServer: true,
+		maxPayload,
+		perMessageDeflate: false,
+		handleProtocols: (offered) => protocols.find((protocol) => offered.has(protocol)) ?? false,
+	});
 }
 
 /** The subprotocols an upgrade offers. */
@@ -345,6 +391,12 @@ function offeredProtocols(request: IncomingMessage): Set<string> {
 export function bearer(request: IncomingMessage): string | undefined {
 	const match = /^Bearer (\S+)$/.exec(request.headers.authorization ?? "");
 	return match?.[1];
+}
+
+/** The single-use channel ticket of an upgrade, when it carries one; a repeated header is not one. */
+function channelTicket(request: IncomingMessage): string | undefined {
+	const header = request.headers["x-radius-channel-ticket"];
+	return typeof header === "string" ? header : undefined;
 }
 
 /** Refuses an upgrade with `status` and a JSON error `code`, then ends the connection. */
